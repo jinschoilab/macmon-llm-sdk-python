@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -9,6 +11,65 @@ from typing import AsyncIterator, Callable, Iterator, Optional
 import httpx
 
 from ._exporter import Exporter
+
+_RETRY_WINDOW_SEC = 120.0
+
+
+# ── trace linking (opt-in) ──────────────────────────────────────────────────
+#
+# This transport has no knowledge of any APM agent. It only reads a W3C traceparent
+# if one already reaches the outgoing request as an HTTP header — e.g. an APM agent's
+# outbound-call instrumentation already injected it (macmon-apm-java's OkHttp advice does
+# this today; macmon-apm-python does not yet). Best-effort: empty if absent/malformed.
+def _extract_trace_id(request: httpx.Request) -> str:
+    tp = request.headers.get("traceparent", "")
+    if not tp:
+        return ""
+    parts = tp.split("-")
+    if len(parts) < 2 or len(parts[1]) != 32:
+        return ""
+    return parts[1]
+
+
+def _request_fingerprint(method: str, path: str, body: bytes) -> str:
+    """Identifies 'the same logical request' across retry attempts the vendor SDK issues."""
+    h = hashlib.sha256()
+    h.update(method.encode())
+    h.update(path.encode())
+    h.update(body)
+    return h.hexdigest()[:16]
+
+
+class _RetryTracker:
+    """Tracks how many times a request fingerprint has recently been seen.
+
+    This transport has no retry logic of its own — it only observes retries the underlying
+    vendor client (openai/anthropic SDKs, which wrap httpx with their own retry loop) issues.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._entries: dict[str, tuple[int, float]] = {}  # fp -> (count, last_seen)
+        self._ops = 0
+
+    def bump(self, fp: str) -> int:
+        now = time.monotonic()
+        with self._lock:
+            self._ops += 1
+            if self._ops % 200 == 0:
+                self._sweep(now)
+            count, last_seen = self._entries.get(fp, (-1, now))
+            if count < 0 or now - last_seen > _RETRY_WINDOW_SEC:
+                self._entries[fp] = (0, now)
+                return 0
+            new_count = count + 1
+            self._entries[fp] = (new_count, now)
+            return new_count
+
+    def _sweep(self, now: float) -> None:
+        stale = [k for k, (_, ts) in self._entries.items() if now - ts > _RETRY_WINDOW_SEC]
+        for k in stale:
+            del self._entries[k]
 
 
 @dataclass
@@ -95,6 +156,7 @@ class LLMMonTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
         self._exporter = Exporter(opts.endpoint)
         self._sync = opts.transport or httpx.HTTPTransport()
         self._async = opts.async_transport or httpx.AsyncHTTPTransport()
+        self._retry_tracker = _RetryTracker()
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         provider = _detect_provider(request.url.host)
@@ -103,6 +165,8 @@ class LLMMonTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
 
         req_body = request.content
         is_stream = _is_streaming(req_body)
+        retry_count = self._retry_tracker.bump(_request_fingerprint(request.method, request.url.path, req_body))
+        trace_id = _extract_trace_id(request)
         start = time.monotonic()
 
         try:
@@ -111,6 +175,10 @@ class LLMMonTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
             rec = _make_record(provider, req_body, b"", 0, _ms(start), 0,
                                self._app, self._feature, self._log_prompts)
             rec["error"] = str(exc)
+            if retry_count:
+                rec["retry_count"] = retry_count
+            if trace_id:
+                rec["trace_id"] = trace_id
             self._exporter.send(rec)
             raise
 
@@ -126,6 +194,10 @@ class LLMMonTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
             def on_done(buf: bytes) -> None:
                 rec = _parse_stream_record(provider, req_body, buf, response.status_code,
                                            latency_ms, ttft[0], self._app, self._feature, self._log_prompts)
+                if retry_count:
+                    rec["retry_count"] = retry_count
+                if trace_id:
+                    rec["trace_id"] = trace_id
                 self._exporter.send(rec)
 
             return httpx.Response(
@@ -139,6 +211,10 @@ class LLMMonTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
         body = b"".join(chunks)
         rec = _make_record(provider, req_body, body, response.status_code,
                            latency_ms, 0, self._app, self._feature, self._log_prompts)
+        if retry_count:
+            rec["retry_count"] = retry_count
+        if trace_id:
+            rec["trace_id"] = trace_id
         self._exporter.send(rec)
 
         return httpx.Response(
@@ -155,6 +231,8 @@ class LLMMonTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
 
         req_body = request.content
         is_stream = _is_streaming(req_body)
+        retry_count = self._retry_tracker.bump(_request_fingerprint(request.method, request.url.path, req_body))
+        trace_id = _extract_trace_id(request)
         start = time.monotonic()
 
         try:
@@ -163,6 +241,10 @@ class LLMMonTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
             rec = _make_record(provider, req_body, b"", 0, _ms(start), 0,
                                self._app, self._feature, self._log_prompts)
             rec["error"] = str(exc)
+            if retry_count:
+                rec["retry_count"] = retry_count
+            if trace_id:
+                rec["trace_id"] = trace_id
             self._exporter.send(rec)
             raise
 
@@ -178,6 +260,10 @@ class LLMMonTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
             def on_done(buf: bytes) -> None:
                 rec = _parse_stream_record(provider, req_body, buf, response.status_code,
                                            latency_ms, ttft[0], self._app, self._feature, self._log_prompts)
+                if retry_count:
+                    rec["retry_count"] = retry_count
+                if trace_id:
+                    rec["trace_id"] = trace_id
                 self._exporter.send(rec)
 
             return httpx.Response(
@@ -193,6 +279,10 @@ class LLMMonTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
         body = b"".join(chunks)
         rec = _make_record(provider, req_body, body, response.status_code,
                            latency_ms, 0, self._app, self._feature, self._log_prompts)
+        if retry_count:
+            rec["retry_count"] = retry_count
+        if trace_id:
+            rec["trace_id"] = trace_id
         self._exporter.send(rec)
 
         return httpx.Response(
@@ -317,7 +407,15 @@ def _make_record(
 
         err = rp.get("error")
         if err:
-            rec["error"] = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+            if isinstance(err, dict):
+                rec["error"] = err.get("message", str(err))
+                # type: OpenAI/Anthropic/Groq/Mistral/OpenRouter류 공통 REST 관례.
+                # status: Gemini 전용 필드명("RESOURCE_EXHAUSTED" 등) — 둘 다 없으면 생략.
+                code = err.get("type") or err.get("status")
+                if code:
+                    rec["error_code"] = code
+            else:
+                rec["error"] = str(err)
 
     rec["cost_usd"] = _estimate_cost(
         provider, rec.get("model", ""),
@@ -452,4 +550,21 @@ def _price_per_1m(provider: str, model: str) -> tuple[float, float]:
         if "large" in m:         return 8.00, 24.00
     elif provider == "groq":
         return 0.10, 0.10
+    elif provider == "cohere":
+        if "r7b" in m:              return 0.0375, 0.15
+        if "r-plus" in m or "r+" in m: return 2.50, 10.00
+        if "command-a" in m:       return 2.50, 10.00
+        if "command-r" in m:       return 0.50, 1.50
+        if "light" in m:           return 0.30, 0.60
+    elif provider == "openrouter":
+        # OpenRouter는 자체 마진 없이 하위 모델 가격을 그대로 패스스루 —
+        # "vendor/model" 형태의 모델명에서 vendor를 떼어 기존 표를 재사용한다.
+        if "/" in m:
+            vendor, _, rest = m.partition("/")
+            vendor_map = {
+                "openai": "openai", "anthropic": "anthropic", "google": "gemini",
+                "mistralai": "mistral", "mistral": "mistral", "cohere": "cohere",
+            }
+            if vendor in vendor_map:
+                return _price_per_1m(vendor_map[vendor], rest)
     return 0.0, 0.0
