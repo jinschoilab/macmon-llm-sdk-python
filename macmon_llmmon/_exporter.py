@@ -5,8 +5,9 @@ import urllib.request
 
 
 class Exporter:
-    def __init__(self, endpoint: str) -> None:
+    def __init__(self, endpoint: str, token: str = "") -> None:
         self._url = endpoint.rstrip("/") + "/ingest/llm"
+        self._token = token
         self._buf: list[dict] = []
         self._lock = threading.Lock()
         self._started = False
@@ -31,10 +32,13 @@ class Exporter:
 
         try:
             body = json.dumps({"records": batch}).encode()
+            headers = {"Content-Type": "application/json"}
+            if self._token:
+                headers["Authorization"] = "Bearer " + self._token
             req = urllib.request.Request(
                 self._url,
                 data=body,
-                headers={"Content-Type": "application/json"},
+                headers=headers,
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=5):

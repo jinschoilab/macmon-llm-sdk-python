@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -75,6 +76,7 @@ class _RetryTracker:
 @dataclass
 class Options:
     endpoint: str
+    token: str = ""
     app: str = ""
     feature: str = ""
     log_prompts: bool = False
@@ -153,7 +155,8 @@ class LLMMonTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
         self._app = opts.app
         self._feature = opts.feature
         self._log_prompts = opts.log_prompts
-        self._exporter = Exporter(opts.endpoint)
+        token = opts.token or os.getenv("MACMON_LLM_INGEST_TOKEN", "")
+        self._exporter = Exporter(opts.endpoint, token)
         self._sync = opts.transport or httpx.HTTPTransport()
         self._async = opts.async_transport or httpx.AsyncHTTPTransport()
         self._retry_tracker = _RetryTracker()
